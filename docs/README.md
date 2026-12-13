@@ -1,115 +1,304 @@
-# 🛡️ AntiFraud System 🛡️
+# AntiFraud System
 
-Bem-vindo ao projeto AntiFraud System! Este projeto tem o objetivo de mostrar uma solução robusta para prevenção e detecção de fraudes ocorridas em meio às transações bancárias. 💳🚫
+Banking API that hardens account access against takeover fraud: two-step e-mail
+verification before a session exists, short-lived server-side sessions, and a
+queryable audit record of every access attempt.
 
----
+[![Tests](https://github.com/MarcosVOS/antifraud/actions/workflows/test.yml/badge.svg)](https://github.com/MarcosVOS/antifraud/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+![Java](https://img.shields.io/badge/Java-21-007396)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.5-6DB33F)
 
-## 🚀 Como Rodar Localmente
+Built in about three weeks (May–June 2025) by [a team of five](https://github.com/MarcosVOS/antifraud/graphs/contributors)
+for a Bradesco-sponsored challenge. Java 21 · Spring Boot 3.4.5 · PostgreSQL 17 · Docker.
 
-Para colocar o projeto no ar em sua máquina local e aproveitar a produtividade máxima com o recarregamento automático (hot reload) das suas alterações no código, basta usar o seguinte comando:
+**My part:** project and CI setup, the Customer domain, the two-step
+authentication flow, and the access-audit trail — details in
+[What I built](#what-i-built).
 
+## Why this exists
+
+Account takeover is usually visible at the access boundary before it is visible
+in the money. A transfer that looks ordinary in isolation looks very different
+next to "third failed password from a new IP, nine minutes ago".
+
+So this API treats the login path as the product, not as plumbing:
+
+- A password alone never produces a session. It produces a one-time token sent
+  to the customer's registered e-mail, valid for 15 minutes.
+- Every attempt — success and failure — is written to an `access_log` row with
+  IP, user agent, HTTP method, path, session id and a typed outcome
+  (`SUCCESS-TOKEN_SENT`, `FAILURE-INVALID_CREDENTIALS`, `FAILURE-EMAIL_MISMATCH`,
+  `FAILURE-SESSION_NOT_FOUND`, …). That record is a database table, not a log
+  line, so it is queryable and joinable to the customer.
+- Transactions carry type-specific invariants that are checked before anything
+  is persisted.
+
+What it is **not**: there is no fraud scoring, no rules engine and no model.
+"Anti-fraud" here means prevention plus auditability — the substrate a detector
+would read from, not the detector.
+
+## The login path
+
+```mermaid
+sequenceDiagram
+    actor C as Client
+    participant API as AntiFraud API
+    participant DB as PostgreSQL
+    participant M as Azure Communication Services
+
+    C->>API: POST /auth/login {email, password}
+    API->>DB: find customer by e-mail, compare BCrypt hash
+    alt credentials rejected
+        API->>DB: INSERT access_log (LOGIN, FAILURE-INVALID_CREDENTIALS, ip, ua)
+        API-->>C: 401 Invalid credentials
+    else credentials accepted
+        API->>M: send one-time token (TTL 15 min)
+        API->>DB: INSERT access_log (LOGIN, SUCCESS-TOKEN_SENT, ip, ua)
+        API-->>C: 200 Verification token sent to email
+    end
+
+    C->>API: POST /auth/verify-token {email, token}
+    API->>API: consume token once, check it belongs to this e-mail
+    API->>DB: INSERT access_log (LOGIN, SUCCESS-TOKEN_VALIDATED, ip, ua)
+    API-->>C: 200 {sessionId}  (TTL 1 h)
+```
+
+## Run it
+
+Docker is the only prerequisite. The `.env` step is required — `compose.yml`
+reads `env_file: .env`, and `.env` is gitignored.
+
+```bash
+git clone https://github.com/MarcosVOS/antifraud.git
+cd antifraud
+cp default.env .env
 docker compose up --watch
+```
 
-👉 Este comando faz a mágica acontecer: ele inicia todos os serviços definidos no compose.yml e o Docker Compose começa a monitorar seus arquivos de código localmente. Assim que você salva uma mudança, ela é automaticamente sincronizada e aplicada ao contêiner, sem precisar reiniciar tudo! ✨
+`--watch` syncs `./src` into the container and restarts the app on save.
 
----
+| Service | URL | Notes |
+| --- | --- | --- |
+| API | http://localhost:8080 | `GET /` returns `the application is ok` |
+| OpenAPI UI | http://localhost:8080/swagger-ui.html | springdoc 2.8.8 defaults; raw spec at `/v3/api-docs` |
+| Health | http://localhost:8080/actuator/health | Spring Boot Actuator |
+| pgAdmin | http://localhost:8888 | credentials from `.env` |
+| PostgreSQL | localhost:5432 | database `antiFraudSystem` |
 
-## ✅ Como Executar os Testes
+E-mail delivery needs `AZURE_COMMUNICATION_SERVICE_ENDPOINT` and
+`AZURE_COMMUNICATION_SERVICE_ACCESS_KEY` in `.env`; they ship empty. Without
+them `/auth/login` still records the attempt and still returns 200 — the token
+just never arrives, so read it from the `access_log` table or the app logs to
+continue the flow locally.
 
-A qualidade é fundamental em um sistema antifraude! Para garantir que tudo está funcionando como esperado e que as novas funcionalidades não quebraram nada, execute os testes automatizados com este comando:
+Tests:
 
-docker compose exec app ./mvnw test
+```bash
+docker compose exec app ./mvnw test   # inside the container
+./mvnw test                           # locally, needs JDK 21
+```
 
-🔬 Este comando é super inteligente: ele executa o Maven Wrapper (./mvnw) diretamente dentro do contêiner app, onde sua aplicação está rodando. Isso garante que os testes sejam executados em um ambiente idêntico ao de produção, eliminando surpresas! 🧪
+Seed the database with realistic Brazilian fake data (`faker`, `requests`):
 
----
+```bash
+pip install faker requests
+python scripts/popular_banco_geral.py
+```
 
-## 📁 Explicação da Estrutura de Pastas
+## Try it
 
-A organização deste projeto segue uma estrutura de pastas clara e padronizada, típica de aplicações Java Spring Boot que utilizam Maven para gerenciamento de dependências e Docker para a conteinerização. Essa estrutura é projetada para promover a modularidade, clareza e facilidade de manutenção.
+Ready-to-run request collections live in [`requests/`](requests) as `.http`
+files (IntelliJ HTTP Client / VS Code REST Client), grouped by resource.
 
-### 1. Arquivos na Raiz do Projeto (Configuração e Ferramentas Essenciais)
+```bash
+# 1. create a customer (CPF is validated with the Brazilian check digits)
+curl -X PUT -X POST localhost:8080/customers -H 'Content-Type: application/json' -d '{
+  "name": "Ana Souza",
+  "cpf": "529.982.247-25",
+  "dateOfBirth": "1995-04-12",
+  "email": "ana@example.com",
+  "phone": "11987654321",
+  "address": {"street":"Rua A","number":"100","neighborhood":"Centro",
+              "city":"Sao Paulo","state":"SP","zipCode":"01001-000"},
+  "password": "s3nh4-forte"
+}'
 
-São os alicerces do projeto, configurando o ambiente e as principais ferramentas de desenvolvimento e execução:
+# 2. open an account for that customer
+curl -X POST localhost:8080/accounts/newaccount -H 'Content-Type: application/json' -d '{
+  "account_number": "000123", "agency": "0001", "balance": 1500.00,
+  "account_type": "CORRENTE", "account_status": "ATIVA",
+  "customerId": "<customer-uuid>"
+}'
 
-* Dockerfile: 🐳 É a "receita" para construir a imagem Docker da sua aplicação. Ele descreve como o ambiente de execução deve ser configurado dentro de um contêiner, garantindo consistência em qualquer lugar.
-* compose.yml: Define como os serviços Docker do projeto (como a aplicação principal e, talvez, um banco de dados) são orquestrados e como eles interagem entre si em seu ambiente local.
-* default.env: Contém variáveis de ambiente padrão para a aplicação, úteis para configurar portas, credenciais de banco de dados, etc.
-* mvnw e mvnw.cmd: Scripts do Maven Wrapper. Permitem executar comandos Maven (ex: compilar, testar) sem precisar ter o Maven instalado globalmente na sua máquina. Isso garante que a versão correta do Maven seja sempre usada por todos os desenvolvedores! 🤝
-* pom.xml: O Project Object Model do Maven. Este é o arquivo central de configuração do seu projeto Maven, onde são declaradas todas as dependências (as bibliotecas que o projeto usa), plugins e outras configurações de build.
-* requests/: Pasta dedicada a requisições HTTP de teste, ideal para testar a API.
-    * └── users/: Subpasta para organizar requisições relacionadas especificamente a usuários.
-        * └── users.http: Um arquivo contendo exemplos de requisições HTTP para os endpoints da API de usuários.
+# 3. step one: password -> token by e-mail
+curl -X POST localhost:8080/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"ana@example.com","password":"s3nh4-forte"}'
 
----
+# 4. step two: token -> session
+curl -X POST localhost:8080/auth/verify-token -H 'Content-Type: application/json' \
+  -d '{"email":"ana@example.com","token":"<uuid-from-email>"}'
+# -> {"sessionId":"..."}
 
-### 2. Pasta src (Onde o Código-Fonte Reside)
+# 5. what the audit trail recorded
+curl localhost:8080/auth/session/<sessionId>
+```
 
-A pasta src é o coração do projeto, contendo todo o código-fonte da aplicação e seus respectivos testes. Ela é dividida logicamente em main (código da aplicação) e test (código dos testes).
+## API surface
 
-#### 2.1. src/main (Código Principal da Aplicação)
+| Group | Endpoints |
+| --- | --- |
+| Auth | `POST /auth/login` · `POST /auth/verify-token` · `GET /auth/session/{sessionToken}` |
+| Customers | `GET /customers` · `GET /customers/{id}` · `POST /customers` · `PUT /customers/{id}` · `DELETE /customers/{id}` |
+| Accounts | `GET /accounts/{id}` · `POST /accounts/newaccount` · `PUT /accounts/updateAccount/{id}` · `DELETE /accounts/deleteAccount/{id}` |
+| Transactions | `GET /transactions` · `GET /transactions/{id}` · `POST /transactions` · `POST /transactions/payment` · `PUT /transactions/{id}` · `DELETE /transactions/{id}` |
+| Access logs | `GET /logs/{id}` · `POST /logs` · `DELETE /logs/{id}` |
+| Ops | `GET /` · `GET /info` · `POST /sendmailTest` |
 
-Aqui reside a inteligência e a lógica de negócios do sistema antifraude:
+Full schemas, examples and status codes: the Swagger UI above. Auth endpoints
+carry `@Operation` / `@ApiResponses` annotations; the CRUD groups do not yet.
 
-* java/: Contém todo o código-fonte Java.
-    * └── com/bradesco/antifraud/: Esta é a estrutura de pacotes Java da aplicação, seguindo a convenção de nomeação reversa de domínio (com.bradesco.antifraud).
-        * AntiFraudSystemApplication.java: 🚀 A classe principal que inicializa e executa a aplicação Spring Boot.
-        * ├── config/: Classes de configuração da aplicação (ex: segurança, configurações de beans).
-        * ├── controller/: Contém os controladores REST (CustomerController.java, HealthCheckController.java), que são os "portões" da sua API. Eles recebem as requisições HTTP e as encaminham para os serviços apropriados.
-        * ├── dto/: Data Transfer Objects (DTOs). São classes simples usadas para encapsular e transferir dados entre camadas da aplicação ou para o cliente da API, geralmente para serialização/desserialização JSON.
-        * ├── exception/: Classes para lidar com exceções e erros na sua aplicação (GlobalExceptionHandler.java), garantindo que a API retorne respostas de erro padronizadas e úteis.
-        * ├── mapper/: Pode conter lógica para converter objetos de um tipo para outro (ex: de um DTO para uma entidade de banco de dados), frequentemente usando bibliotecas de mapeamento.
-        * ├── model/: Contém as classes de modelo de domínio ou entidades (Address.java, Customer.java), que representam as estruturas de dados e a lógica de negócios essencial do seu sistema.
-        * ├── repository/: Interfaces ou classes que lidam com a interação com o banco de dados (CustomerRepository.java), abstraindo as operações de persistência de dados (salvar, buscar, etc.).
-        * ├── security/: Classes relacionadas à segurança da aplicação (ex: autenticação, autorização de usuários).
-        * └── service/: Contém as classes de serviço (CustomerService.java), que implementam a lógica de negócios principal da aplicação, orquestrando as operações entre os controladores e os repositórios.
-* resources/: Inclui arquivos de configuração e recursos estáticos para a aplicação.
-    * ├── application.properties: O principal arquivo de configuração do Spring Boot, onde você define propriedades como portas do servidor, configurações de banco de dados, níveis de log e muito mais.
-    * ├── static/: Para recursos estáticos (HTML, CSS, JavaScript, imagens) que podem ser servidos diretamente pelo aplicativo (ex: se houver um pequeno frontend).
-    * └── templates/: Usado para templates de view (se a aplicação renderizar páginas HTML dinamicamente no servidor, usando motores como Thymeleaf).
+## How it's put together
 
-### 2.2. `src/test` (Código dos Testes Automatizados)
+A single Spring Boot module, conventional layering, package
+`com.bradesco.antifraud`:
 
-Esta pasta contém todos os testes automatizados do projeto, espelhando a estrutura de pacotes de src/main para facilitar a localização dos testes correspondentes. É aqui que garantimos a confiabilidade do sistema! 🧪
+```
+controller → service → repository (Spring Data JPA) → PostgreSQL
+```
 
-* java/: Contém o código-fonte dos testes Java.
-    * └── com/bradesco/antifraud/: Estrutura de pacotes para os testes.
-        * ├── AntiFraudSystemApplicationTests.java: Um teste básico que verifica se o contexto da aplicação Spring Boot carrega corretamente, garantindo que a aplicação pode ser iniciada.
-        * ├── controller/: Contém os testes para seus controladores (CustomerController.java, HealthCheckController.java), simulando requisições HTTP para validar o comportamento da API.
-        * └── service/: Contém os testes para suas classes de serviço (CustomerService.java), focando na validação da lógica de negócios principal.
-* resources/: Contém recursos específicos para o ambiente de teste.
-    * └── application.properties: Um arquivo de propriedades específico para testes, que pode sobrescrever configurações do main para o ambiente de teste (ex: usar um banco de dados em memória para testes).
+Where the fraud-relevant logic actually lives:
 
----
+| Concern | Where |
+| --- | --- |
+| Two-step auth, outcome taxonomy | `controller/AuthController` |
+| One-time tokens (15 min) | `service/TokenService` |
+| Sessions (1 h) | `service/SessionService` |
+| Audit record enrichment (IP, UA, session, method) | `service/AccessLogService` |
+| Transaction invariants | `service/TransactionService#validate` |
+| Password hashing (BCrypt) | `security/SecurityConfig` + `service/CustomerService` |
 
-## 🔁 Fluxo de CI/CD (Integração e Entrega Contínua)
+Transaction invariants, by type — violations return `409 Conflict` with a
+reason instead of a generic 400:
 
-O Fluxo de CI/CD para o "AntiFraudSystem" é uma automação essencial que garante que cada alteração no código seja validada e entregue de forma eficiente, do desenvolvimento à produção. A ideia é ter um sistema antifraude sempre atualizado, testado e pronto para uso! 🚀✨
+| Type | Source account | Destination account |
+| --- | --- | --- |
+| `DEPOSITO` | — | required |
+| `SAQUE` | required | — |
+| `TRANSFERENCIA` | required | required |
+| `PAGAMENTO` | required | — |
 
-### 1. Integração Contínua (CI): Qualidade e Verificação Automática 🚦
+## Technical decisions
 
-Esta fase foca em integrar o código frequentemente e detectar problemas rapidamente:
+**Second factor over e-mail, not SMS or TOTP.** Azure Communication Services
+was already available to the team and needs no enrolment step, which mattered
+for a three-week build with live demos. *Trade-off:* e-mail is a weaker channel
+than TOTP and gives no offline second factor. The token generation and delivery
+sit behind `TokenService` and `EmailService`, so swapping the channel is a
+replacement of one service, not of the flow.
 
-1.  Commit do Código: 🧑‍💻 Um desenvolvedor finaliza sua funcionalidade ou correção e envia (faz git push) suas alterações para o repositório Git.
-2.  Gatilho Automático: ⚡️ Cada push (ou Pull Request/Merge Request) aciona automaticamente o pipeline de CI no servidor (ex: GitLab CI/CD, GitHub Actions).
-3.  Build & Testes: 🏗️ O servidor de CI, utilizando o mvnw do projeto, realiza:
-    * Compilação: Garante que todo o código (src/main/java) seja compilado sem erros.
-    * Execução de Testes: Roda todos os testes automatizados (src/test/java), incluindo testes unitários e de integração (CustomerControllerTest, CustomerServiceTest). Se qualquer teste falhar, o pipeline é interrompido imediatamente, e o desenvolvedor é alertado para corrigir.
-4.  Análise de Qualidade (Opcional): 🔍 Ferramentas podem analisar o código em busca de bugs, vulnerabilidades de segurança e padrões de código (ex: SonarQube).
-5.  Criação do Artefato: 📦 Se tudo passar, o Maven empacota a aplicação, gerando o arquivo JAR executável (antifraud-system.jar).
-6.  Construção da Imagem Docker: 🏗️ Usando o Dockerfile, uma imagem Docker da aplicação é criada, empacotando o JAR e tudo o que ela precisa para rodar em um contêiner isolado.
-7.  Push para Registro: ⬆️ A imagem Docker é então enviada para um registro de contêineres (ex: Docker Hub, GitLab Container Registry), tornando-a disponível para implantação em qualquer ambiente.
+**Opaque server-side sessions instead of JWT.** The point of the project is
+stopping a takeover that is already in progress, and a stateless JWT cannot be
+revoked before it expires. An opaque id looked up server-side can. *Trade-off:*
+it needs shared state, which is the weakest part of the current implementation
+(see limitations).
 
-Resultado da CI: Uma imagem Docker do "AntiFraudSystem" que foi exaustivamente compilada e testada, pronta para as próximas etapas de entrega. 🌟
+**Audit as a first-class entity, not application logs.** `access_log` is a
+table with a foreign key to `customers`, so "failed attempts for this customer
+in the last hour from a new IP" is a query, not a log search — which is what a
+rules engine would need. *Trade-off:* a database write on the hot login path,
+and no retention policy.
 
-### 2. Entrega Contínua (CD): Do Teste à Produção ✨
+**Invariants in the service layer, not in database constraints.** The four
+transaction types have genuinely different shapes, and the service can return a
+specific reason per violation. *Trade-off:* nothing enforces them against a
+direct write to the table.
 
-Após a validação bem-sucedida pela CI, o CD se encarrega de levar a aplicação aos ambientes de teste e, finalmente, aos usuários:
+**`ddl-auto=update` instead of Flyway.** Deliberate speed trade for the
+timebox: the schema moved almost daily. *Trade-off:* no reproducible schema
+history and no safe production path. This is the first thing I would change.
 
-1.  Implantação em Homologação: 🧪 A imagem Docker testada é automaticamente puxada e implantada em um ambiente de homologação (staging ou QA), que simula o ambiente de produção.
-2.  Testes Mais Amplos: 🌐 Nesta fase, podem ser realizados testes adicionais e mais aprofundados, como testes de aceitação do usuário (UAT), testes de performance e segurança, para uma validação completa do sistema em um ambiente próximo ao real.
-3.  Aprovação para Produção (Entrega Contínua): ✅ Se o projeto optar pela Entrega Contínua, após a validação em homologação, uma aprovação manual é necessária (geralmente um "clique" em um botão no sistema de CI/CD) para iniciar a implantação em produção.
-4.  Implantação em Produção (Implantação Contínua - se for o caso): 🚀 Se o projeto estiver configurado para Implantação Contínua, a implantação em produção acontece automaticamente assim que todas as etapas e testes anteriores forem concluídos com sucesso, sem intervenção humana. O sistema antifraude está agora ativo para os clientes!
-5.  Monitoramento: 👀 Uma vez em produção, a aplicação é continuamente monitorada para garantir seu funcionamento ideal, desempenho e para detectar rapidamente quaisquer anomalias ou problemas.
+## Tests and CI
 
-Tudo isso contribui para um sistema de detecção de fraudes robusto, eficiente e sempre atualizado, protegendo as transações bancárias de forma contínua! 💖
+20 test methods across 10 classes, run on an H2 in-memory database via a
+separate test profile (`src/test/resources/application.properties`,
+`ddl-auto=create-drop`). Controller tests use a `@TestConfiguration` that
+replaces the security filter chain.
+
+Coverage is uneven and worth stating plainly: `AccountService` is the best
+covered (9 cases, including the not-found and already-exists paths);
+`CustomerService`, the mapper and the controllers have smoke-level coverage;
+**the auth flow and `processTransaction` have no tests at all.** There is no
+coverage gate in CI.
+
+Two workflows:
+
+- [`test.yml`](.github/workflows/test.yml) — JDK 21 (Temurin), cached Maven
+  repository, `./mvnw test` on every push and pull request to `main`.
+- [`main_antifraud.yml`](.github/workflows/main_antifraud.yml) — `mvn clean
+  install`, JAR artifact, then OIDC login and deploy to an Azure Web App on
+  push to `main`.
+
+## Known limitations
+
+Written against the code as it stands, not as a roadmap wishlist.
+
+1. **No endpoint is actually protected.** `SecurityConfig` disables CSRF and
+   permits every request. Sessions are issued and recorded but never enforced
+   by a filter, so the audit trail is accurate while the authorization it
+   describes is not applied. Closing this means a filter that resolves the
+   session id and populates the `SecurityContext`.
+2. **Token and session stores are in-memory `ConcurrentHashMap`s.** They do not
+   survive a restart and do not work behind more than one instance — directly
+   at odds with the revocable-session decision above. Redis or a table is the
+   fix.
+3. **The verification token is a raw UUID in the e-mail subject line.** The
+   six-digit `SecureRandom` code is written but commented out in
+   `AuthController`. Subject lines leak into notifications and previews.
+4. **Balance updates in `processTransaction` are wrong and not atomic.** The
+   origin/destination balance variables are swapped, the `DEPOSITO` branch
+   debits the origin, and the two `updateAccount` calls are not wrapped in a
+   transaction, so a partial failure leaves the pair inconsistent. There is a
+   `// o balance de quem envia não está sendo subtraido corretamente` comment
+   in the code marking it.
+5. **Two transaction validations have inverted conditions.** For `DEPOSITO`
+   and `SAQUE` the guard throws when the account is *absent* while the message
+   says it should be absent, so both types currently require both accounts.
+6. **`POST /customers` and `PUT /customers/{id}` accept and return the JPA
+   entity**, which serialises the BCrypt hash back in the response. These two
+   endpoints need the response DTO the rest of the API already has.
+7. **Smaller items:** the domain model mixes English class names with
+   Portuguese field names (`contaDeOrigem`, `valor`, `tipo`); `AccountDTO` and
+   `AccountDto` both exist; `/accounts` uses verb-in-path routes
+   (`/newaccount`, `/updateAccount/{id}`); `TransactionController` and
+   `TransactionService` still carry debug `System.out.println` calls.
+
+## What I built
+
+Of 138 commits across five contributors, mine were:
+
+- **Project and infrastructure setup** — the Spring Boot skeleton, Docker
+  Compose with PostgreSQL and pgAdmin, container live reload, `default.env`,
+  and both GitHub Actions workflows (test on PR, deploy to Azure).
+- **Customer domain** — `Customer`/`Address` entities with Bean Validation
+  (including Hibernate's `@CPF`), repository, service, controller, and the
+  `GlobalExceptionHandler` that turns validation and runtime failures into
+  consistent error responses.
+- **The two-step authentication flow** — `/auth/login`, `/auth/verify-token`
+  and `/auth/session/{token}`, `TokenService`, `SessionService`, BCrypt
+  hashing in `CustomerService`, and token delivery through
+  `EmailService`.
+- **The audit trail** — enriching `AccessLog` and the logging path with IP,
+  session id, HTTP method and the `SUCCESS-*`/`FAILURE-*` outcome taxonomy,
+  plus fixing the entity's UUID generation and join mapping.
+- **Test and documentation groundwork** — the H2 test profile,
+  `TestSecurityConfig`, the first service and controller tests, the `.http`
+  request collections, and the Python seeding scripts.
+
+Transactions, accounts and the e-mail service internals were built by
+teammates; see the [contributors graph](https://github.com/MarcosVOS/antifraud/graphs/contributors)
+and the pull request history.
+
+## License
+
+[MIT](LICENSE) © 2025 Marcos Vinicius Oliveira Silva and contributors.
